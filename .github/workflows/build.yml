@@ -1,24 +1,20 @@
-name: Build APK dari ZIP
+name: Build APK
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "FotoWidget.zip"
-      - ".github/workflows/build.yml"
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repo (berisi FotoWidget.zip)
+        uses: actions/checkout@v4
 
-      - name: Ekstrak ZIP
+      - name: Extract FotoWidget.zip apa adanya
         run: |
           unzip -q FotoWidget.zip -d extracted
-          PROJECT_DIR=$(dirname "$(find extracted -name settings.gradle.kts | head -1)")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Proyek ditemukan di: $PROJECT_DIR"
+          ls -la extracted/FotoWidget
 
       - uses: actions/setup-java@v4
         with:
@@ -31,11 +27,14 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Build APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --stacktrace
+      - name: Build debug APK
+        working-directory: extracted/FotoWidget
+        run: gradle assembleDebug --no-daemon
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: FotoWidget-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          path: extracted/FotoWidget/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          
