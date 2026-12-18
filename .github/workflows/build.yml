@@ -16,10 +16,12 @@ jobs:
           unzip -q FotoWidget.zip -d extracted
           ls -la extracted/FotoWidget
 
-      - name: Patch widget agar bisa di-resize (untuk daftar tumpuk)
+      - name: Patch widget agar mirip widget yang bisa ditumpuk
         run: |
           F=extracted/FotoWidget/app/src/main/res/xml/photo_widget_info.xml
           sed -i 's|android:resizeMode="none"|android:resizeMode="horizontal\|vertical"\n    android:minResizeWidth="100dp"\n    android:minResizeHeight="90dp"\n    android:maxResizeWidth="450dp"\n    android:maxResizeHeight="350dp"|' "$F"
+          sed -i '/android:configure=/d' "$F"
+          sed -i 's|android:widgetFeatures="reconfigurable" />|/>|' "$F"
           cat "$F"
 
       - uses: actions/setup-java@v4
