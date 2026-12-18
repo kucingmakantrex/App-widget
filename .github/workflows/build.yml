@@ -1,4 +1,4 @@
-name: Build APK
+name: Build APK (LSPosed module)
 
 on:
   workflow_dispatch:
@@ -16,13 +16,248 @@ jobs:
           unzip -q FotoWidget.zip -d extracted
           ls -la extracted/FotoWidget
 
-      - name: Patch widget agar mirip widget yang bisa ditumpuk
+      # Menambahkan modul LSPosed ke proyek hasil extract (file asli di zip tidak diubah).
+      # Hook ke launcher HiOS (com.transsion.launcher3) supaya Foto Widget dianggap
+      # "widget standar" dan muncul di daftar "Widget yang Dapat Ditumpuk".
+      - name: Tambahkan modul LSPosed
         run: |
-          F=extracted/FotoWidget/app/src/main/res/xml/photo_widget_info.xml
-          sed -i 's|android:resizeMode="none"|android:resizeMode="horizontal\|vertical"\n    android:minResizeWidth="100dp"\n    android:minResizeHeight="90dp"\n    android:maxResizeWidth="450dp"\n    android:maxResizeHeight="350dp"|' "$F"
-          sed -i '/android:configure=/d' "$F"
-          sed -i 's|android:widgetFeatures="reconfigurable" />|/>|' "$F"
-          cat "$F"
+          set -e
+          P=extracted/FotoWidget
+
+          # 1) Modul stub API Xposed (compileOnly, tidak ikut masuk APK)
+          S=$P/xposed-api
+          mkdir -p $S/src/main/java/de/robv/android/xposed/callbacks
+          cat > $S/build.gradle.kts <<'XEOF'
+          plugins { `java-library` }
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          XEOF
+          cat > $S/src/main/java/de/robv/android/xposed/callbacks/XCallback.java <<'XEOF'
+          package de.robv.android.xposed.callbacks;
+          public abstract class XCallback {
+              public static class Param {}
+          }
+          XEOF
+          cat > $S/src/main/java/de/robv/android/xposed/callbacks/XC_LoadPackage.java <<'XEOF'
+          package de.robv.android.xposed.callbacks;
+          public abstract class XC_LoadPackage extends XCallback {
+              public static final class LoadPackageParam extends XCallback.Param {
+                  public String packageName;
+                  public String processName;
+                  public ClassLoader classLoader;
+                  public boolean isFirstApplication;
+              }
+          }
+          XEOF
+          cat > $S/src/main/java/de/robv/android/xposed/IXposedHookLoadPackage.java <<'XEOF'
+          package de.robv.android.xposed;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          public interface IXposedHookLoadPackage {
+              void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable;
+          }
+          XEOF
+          cat > $S/src/main/java/de/robv/android/xposed/XC_MethodHook.java <<'XEOF'
+          package de.robv.android.xposed;
+          import de.robv.android.xposed.callbacks.XCallback;
+          import java.lang.reflect.Member;
+          public abstract class XC_MethodHook extends XCallback {
+              public XC_MethodHook() {}
+              protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
+              protected void afterHookedMethod(MethodHookParam param) throws Throwable {}
+              public static class MethodHookParam extends XCallback.Param {
+                  public Member method;
+                  public Object thisObject;
+                  public Object[] args;
+                  public Object getResult() { return null; }
+                  public void setResult(Object result) {}
+              }
+              public class Unhook {
+                  public void unhook() {}
+              }
+          }
+          XEOF
+          cat > $S/src/main/java/de/robv/android/xposed/XposedBridge.java <<'XEOF'
+          package de.robv.android.xposed;
+          import java.util.Set;
+          public final class XposedBridge {
+              public static void log(String text) {}
+              public static Set<XC_MethodHook.Unhook> hookAllMethods(Class<?> hookClass, String methodName, XC_MethodHook callback) { return null; }
+          }
+          XEOF
+          cat > $S/src/main/java/de/robv/android/xposed/XposedHelpers.java <<'XEOF'
+          package de.robv.android.xposed;
+          public final class XposedHelpers {
+              public static Class<?> findClassIfExists(String className, ClassLoader classLoader) { return null; }
+          }
+          XEOF
+
+          # 2) Kode hook
+          J=$P/app/src/main/java/com/ryu/fotowidget
+          cat > $J/XposedInit.java <<'XEOF'
+          package com.ryu.fotowidget;
+
+          import android.content.ComponentName;
+          import java.lang.reflect.Constructor;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          /** Membuat launcher HiOS menganggap Foto Widget sebagai widget standar. */
+          public class XposedInit implements IXposedHookLoadPackage {
+              private static final String SELF = "com.ryu.fotowidget";
+              private static final String LAUNCHER = "com.transsion.launcher3";
+              private static final String STD = "com.transsion.launcher3.widgets.standard.";
+              private static final String VALIDATOR = "com.transsion.launcher3.widgets.WidgetAddWhitelistValidator";
+
+              private static void log(String s) {
+                  XposedBridge.log("[FotoWidget] " + s);
+              }
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+                  if (!LAUNCHER.equals(lp.packageName)) return;
+                  final ClassLoader cl = lp.classLoader;
+                  log("aktif di " + lp.packageName + " (proses " + lp.processName + ")");
+
+                  String[] boolMethods = {
+                      "isStandardWidget", "isStandardWidgetSync", "isStandardWidgetSyncBlocking",
+                      "isCompatibleWidget", "isFeaturedWidget"
+                  };
+                  hookComponentChecks(cl, STD + "WidgetStandardManager", boolMethods);
+                  hookComponentChecks(cl, STD + "WidgetCloudDataProcessor", boolMethods);
+                  hookBatchQuery(cl, STD + "WidgetStandardManager");
+                  hookBatchQuery(cl, STD + "WidgetCloudDataProcessor");
+                  hookSignature(cl, VALIDATOR);
+              }
+
+              private static void hookComponentChecks(ClassLoader cl, String cls, String[] names) {
+                  Class<?> c = XposedHelpers.findClassIfExists(cls, cl);
+                  if (c == null) { log("kelas TIDAK ditemukan: " + cls); return; }
+                  for (final String n : names) {
+                      try {
+                          Set<?> s = XposedBridge.hookAllMethods(c, n, new XC_MethodHook() {
+                              @Override
+                              protected void beforeHookedMethod(MethodHookParam p) {
+                                  ComponentName cn = firstComponent(p.args);
+                                  if (cn != null && SELF.equals(cn.getPackageName())) {
+                                      log(n + "(" + cn.flattenToShortString() + ") -> dipaksa true");
+                                      p.setResult(Boolean.TRUE);
+                                  }
+                              }
+                          });
+                          log(cls + "." + n + " di-hook x" + (s == null ? 0 : s.size()));
+                      } catch (Throwable t) {
+                          log("gagal hook " + cls + "." + n + ": " + t);
+                      }
+                  }
+              }
+
+              @SuppressWarnings({"unchecked", "rawtypes"})
+              private static void hookBatchQuery(final ClassLoader cl, String cls) {
+                  Class<?> c = XposedHelpers.findClassIfExists(cls, cl);
+                  if (c == null) return;
+                  try {
+                      XposedBridge.hookAllMethods(c, "batchQueryWidgetStatus", new XC_MethodHook() {
+                          @Override
+                          protected void afterHookedMethod(MethodHookParam p) {
+                              try {
+                                  if (p.args == null || p.args.length == 0 || !(p.args[0] instanceof List)) return;
+                                  Class<?> ws = XposedHelpers.findClassIfExists(STD + "WidgetCloudDataProcessor$WidgetStatus", cl);
+                                  if (ws == null) return;
+                                  Constructor<?> ctor = ws.getDeclaredConstructor(boolean.class, boolean.class);
+                                  ctor.setAccessible(true);
+                                  Object res = p.getResult();
+                                  Map out = new LinkedHashMap();
+                                  if (res instanceof Map) out.putAll((Map) res);
+                                  boolean changed = false;
+                                  for (Object o : (List) p.args[0]) {
+                                      if (o instanceof ComponentName && SELF.equals(((ComponentName) o).getPackageName())) {
+                                          out.put(o, ctor.newInstance(true, true));
+                                          changed = true;
+                                      }
+                                  }
+                                  if (changed) { p.setResult(out); log("batchQueryWidgetStatus: status widget kita diisi"); }
+                              } catch (Throwable t) {
+                                  log("batchQueryWidgetStatus error: " + t);
+                              }
+                          }
+                      });
+                  } catch (Throwable t) {
+                      log("gagal hook batchQueryWidgetStatus: " + t);
+                  }
+              }
+
+              private static void hookSignature(ClassLoader cl, String cls) {
+                  Class<?> c = XposedHelpers.findClassIfExists(cls, cl);
+                  if (c == null) { log("kelas TIDAK ditemukan: " + cls); return; }
+                  try {
+                      XposedBridge.hookAllMethods(c, "verifyAppSignature", new XC_MethodHook() {
+                          @Override
+                          protected void beforeHookedMethod(MethodHookParam p) {
+                              if (p.args != null) {
+                                  for (Object a : p.args) {
+                                      if (SELF.equals(a)) {
+                                          log("verifyAppSignature(" + SELF + ") -> dipaksa true");
+                                          p.setResult(Boolean.TRUE);
+                                          return;
+                                      }
+                                  }
+                              }
+                          }
+                      });
+                      log(cls + ".verifyAppSignature di-hook");
+                  } catch (Throwable t) {
+                      log("gagal hook verifyAppSignature: " + t);
+                  }
+              }
+
+              private static ComponentName firstComponent(Object[] args) {
+                  if (args == null) return null;
+                  for (Object a : args) if (a instanceof ComponentName) return (ComponentName) a;
+                  return null;
+              }
+          }
+          XEOF
+
+          # 3) Metadata modul + cakupan (launcher) + xposed_init
+          mkdir -p $P/app/src/main/assets
+          printf 'com.ryu.fotowidget.XposedInit\n' > $P/app/src/main/assets/xposed_init
+          cat > $P/app/src/main/res/values/xposed_scope.xml <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposed_scope">
+                  <item>com.transsion.launcher3</item>
+              </string-array>
+          </resources>
+          XEOF
+          python3 - <<'PYEOF'
+          p = "extracted/FotoWidget/app/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          meta = '''
+              <meta-data android:name="xposedmodule" android:value="true" />
+              <meta-data android:name="xposeddescription" android:value="Membuat Foto Widget bisa ditumpuk di launcher HiOS" />
+              <meta-data android:name="xposedminversion" android:value="82" />
+              <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+          '''
+          assert "</application>" in s
+          s = s.replace("</application>", meta + "    </application>", 1)
+          open(p, "w", encoding="utf-8").write(s)
+          PYEOF
+
+          # 4) Daftarkan modul stub dan dependensinya
+          printf '\ninclude(":xposed-api")\n' >> $P/settings.gradle.kts
+          sed -i 's|^dependencies {|dependencies {\n    compileOnly(project(":xposed-api"))|' $P/app/build.gradle.kts
+
+          cat $P/settings.gradle.kts $P/app/build.gradle.kts $P/app/src/main/AndroidManifest.xml
 
       - uses: actions/setup-java@v4
         with:
@@ -47,7 +282,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FotoWidget-apk
+          name: FotoWidget-LSPosed-apk
           path: extracted/FotoWidget/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           
